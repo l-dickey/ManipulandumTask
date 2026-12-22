@@ -1,3 +1,9 @@
+// reward.h - pulse helper for a reward (pump) TTL output (reward.c).
+//
+// NOT USED BY THE TASK. The task never calls reward_init() or reward_start();
+// it drives the pump TTL (GPIO3) directly in the S_REWARD state of
+// main/phase1tieredreward.c. The task does call reward_update() every loop,
+// but with no pulses started that call does nothing.
 #pragma once
 #include "freertos/FreeRTOS.h"
 #include <stdbool.h>

@@ -1,5 +1,20 @@
 // event.c — ESP32-P4, ESP-IDF 5.x
 // Optimized for minimal jitter TTL event markers
+//
+// Width-coded TTL event pulses on one GPIO (GPIO4, passed in by app_main;
+// output, idle low, drive strength GPIO_DRIVE_CAP_3).
+// How a pulse is made: sm_enter() in the trial task queues the event; the
+// "event_marker" task (priority 10, pinned to core 1) takes it from the
+// queue, drives the pin high and starts a 10MHz GPTimer whose alarm interrupt
+// (on_alarm) drives the pin low after the event's width. Widths are listed in
+// EVENT_WIDTH_US below (10-160ms). At least 50µs is left between pulses.
+// Known issue (docs/GUIDE.md section 9): if an event is requested while
+// another pulse is still high, the task waits at most 10ms for it to end;
+// if it is still high then, the new pulse is dropped. In this task that only
+// happens when a premature pull is caught while the 30-50ms CUE pulse is
+// high, so some PENALTY pulses are lost (6.5% of premature trials in our
+// data). Such a trial shows CUE followed by RESET about
+// PENALTY_DURATION_MS later, with no outcome pulse between them.
 #include "event.h"
 #include "driver/gpio.h"
 #include "driver/gptimer.h"
@@ -18,6 +33,10 @@
 #define GPIO_IDLE_LEVEL           0
 #define GPIO_ACTIVE_LEVEL         1
 
+// s_pin: event output pin. s_tim: the 10MHz pulse-width timer.
+// s_q: queue of requested events (16 deep). s_task: the event task.
+// s_done: binary semaphore given by the ISR at the end of each pulse.
+// s_active: true while a pulse is high.
 static gpio_num_t         s_pin    = GPIO_NUM_NC;
 static gptimer_handle_t   s_tim    = NULL;
 static QueueHandle_t      s_q      = NULL;
@@ -26,6 +45,8 @@ static SemaphoreHandle_t  s_done   = NULL;
 static volatile bool      s_active = false;
 
 // Pulse widths in microseconds (3-level discrimination: indices 0-2)
+// These are the TTL codes the analysis decodes; if one is changed, keep every
+// width a few ms away from every other and update the decoder's table.
 static const uint32_t EVENT_WIDTH_US[EVENT_STATE_COUNT] = {
     [INIT]     = 10000,   // 10ms
     [CUE_0]    = 30000,   // 30ms - level 0
@@ -35,14 +56,17 @@ static const uint32_t EVENT_WIDTH_US[EVENT_STATE_COUNT] = {
     [REWARD_0] = 70000,   // 70ms - level 0
     [REWARD_1] = 80000,   // 80ms - level 1
     [REWARD_2] = 90000,   // 90ms - level 2
-    [PENALTY]  = 130000,  // 100ms - early movement penalty
+    [PENALTY]  = 130000,  // 130ms - early movement penalty
     [TIMEOUT]  = 160000,  // 160ms
     [RESET]    = 12000    // 12ms
 };
 
+// width_ok: reject widths under MIN_WIDTH_US (20µs).
 static inline bool width_ok(uint32_t us) { return us >= MIN_WIDTH_US; }
 
 // ISR kept in IRAM for minimal latency
+// on_alarm: GPTimer alarm interrupt at the end of a pulse. Drives the pin
+// low (the falling edge), clears s_active, stops the timer and gives s_done.
 static bool IRAM_ATTR on_alarm(gptimer_handle_t t,
                                const gptimer_alarm_event_data_t *e,
                                void *ctx)
@@ -63,6 +87,10 @@ static bool IRAM_ATTR on_alarm(gptimer_handle_t t,
 }
 
 // IRAM placement ensures fast execution, critical for jitter
+// start_pulse_us: drive the pin high and arm the timer to end the pulse after
+// width_us (alarm count = width_us * 10 at 10MHz). Refuses to start
+// (ESP_ERR_INVALID_STATE) if a pulse is still high; this refusal is what
+// drops an overlapping event.
 static esp_err_t IRAM_ATTR start_pulse_us(uint32_t width_us)
 {
     if (!width_ok(width_us)) return ESP_ERR_INVALID_ARG;
@@ -104,6 +132,8 @@ static esp_err_t IRAM_ATTR start_pulse_us(uint32_t width_us)
     return ESP_OK;
 }
 
+// event_task ("event_marker"): take events from the queue one at a time and
+// emit their pulses. Created by event_init_rmt() at priority 10 on core 1.
 static void event_task(void *arg)
 {
     event_state_t st;
@@ -117,6 +147,10 @@ static void event_task(void *arg)
         if (st >= EVENT_STATE_COUNT) continue;
 
         // If a pulse is still active, wait for completion
+        // The wait is at most 10ms. If the active pulse is still high after
+        // that, start_pulse_us() below refuses and the new event is dropped
+        // (the lost-PENALTY issue, docs/GUIDE.md section 9). If it ends within
+        // 10ms, the new pulse goes out late instead.
         if (s_active) {
             xSemaphoreTake(s_done, pdMS_TO_TICKS(10));
         }
@@ -131,6 +165,11 @@ static void event_task(void *arg)
 
         // Wait for ISR to complete the pulse
         // Add small margin over expected width
+        // Note: s_done is given once at init and again by every ISR, so when
+        // pulses do not overlap this take normally returns at once with the
+        // previous pulse's token, and the task goes back to the queue while
+        // the new pulse is still high. Overlapping requests are then handled
+        // by the 10ms wait above.
         TickType_t timeout_ms = (w_us / 1000) + 5;
         if (xSemaphoreTake(s_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
             // Recovery from stuck pulse
@@ -141,6 +180,11 @@ static void event_task(void *arg)
     }
 }
 
+// event_init_rmt: set up the event output. Called once from app_main with
+// GPIO4 (the second argument, 1000000, is ignored). Configures the pin as an
+// output at idle low with maximum drive strength, creates the 10MHz GPTimer
+// and its alarm callback, the s_done semaphore, a 16-entry event queue and
+// the event task. Despite the name it does not use the RMT peripheral.
 esp_err_t event_init_rmt(gpio_num_t pin, uint32_t ignored_resolution_hz)
 {
     (void)ignored_resolution_hz;
@@ -203,6 +247,8 @@ esp_err_t event_init_rmt(gpio_num_t pin, uint32_t ignored_resolution_hz)
     return ESP_OK;
 }
 
+// event_send_state: queue event `st` for the event task. Waits up to 5ms if
+// the queue is full. Called through sm_enter() at every state transition.
 esp_err_t event_send_state(event_state_t st)
 {
     if (!s_q || st >= EVENT_STATE_COUNT) return ESP_ERR_INVALID_ARG;
@@ -211,6 +257,8 @@ esp_err_t event_send_state(event_state_t st)
     return xQueueSend(s_q, &st, pdMS_TO_TICKS(5)) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
+// event_send_state_immediate: start a pulse from the calling task without
+// the queue. Not used by the task.
 esp_err_t event_send_state_immediate(event_state_t st)
 {
     if (st >= EVENT_STATE_COUNT || !s_tim) return ESP_ERR_INVALID_ARG;
@@ -220,11 +268,15 @@ esp_err_t event_send_state_immediate(event_state_t st)
     return start_pulse_us(EVENT_WIDTH_US[st]);
 }
 
+// event_get_queue_waiting: number of events waiting in the queue (0 before
+// init). Not used by the task.
 uint32_t event_get_queue_waiting(void)
 {
     return s_q ? uxQueueMessagesWaiting(s_q) : 0;
 }
 
+// event_deinit: delete the task, queue, timer and semaphore and leave the
+// pin low. Not used by the task (the event output runs until power-off).
 esp_err_t event_deinit(void)
 {
     if (s_task) { 

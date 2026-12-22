@@ -1,4 +1,19 @@
 // motorctrl.c
+//
+// Motor duty ramp (used by the task) plus a viscous controller and a PID
+// controller (compiled, never called by the task).
+// Ramp: the "motor_ramp" FreeRTOS task (priority 6, period 1ms as started by
+// app_main) steps the applied PWM duty toward a target and writes it to the
+// VNH5019 through apply_control_mcpwm() (motor_init.c: GPIO33 PWM at 20kHz,
+// INA GPIO53, INB GPIO23).
+// How the task uses it (main/phase1tieredreward.c):
+//   - At power-up the target is 0, so the motor is off until the first GO.
+//   - RESET: motor_ramp_set(HIGH_TORQUE, 200) is called once, so the duty
+//     rises in a straight line over 200ms to the hold duty.
+//   - GO: motor_ramp_set(LOW_TORQUE, 50) is called on every 2ms loop. Each
+//     call recomputes the step as 1/50 of the remaining difference per 1ms,
+//     so the duty falls roughly exponentially (time constant about 50ms;
+//     about 90% done after 113ms), not in a straight 50ms ramp.
 
 #include "motorctrl.h"
 #include "motor_init.h"
@@ -14,9 +29,11 @@
 #define MIN_OUTPUT -100.0f
 
 #define MAX_STEPS  16   // 16 * 0.125ms = 2ms @ 125us steps, tune as needed
+                        // (MAX_STEPS is not used anywhere.)
 
 
 // viscous controller state
+// (dt is shared with the PID controller below.)
 static float dt, tau_vel, B, last_vel_filt;
 static int   last_pos;
 
@@ -24,6 +41,10 @@ static int   last_pos;
 static float kp, ki, kd, integral, deriv;
 static int   lastError, deadzone;
 
+// ---------------- Viscous controller (not used by the task) ----------------
+
+// motorctrl_init_viscous: set the sample period dt, the velocity filter time
+// constant tau_vel and the damping coefficient B, and reset the state.
 void motorctrl_init_viscous(float dt_call,
                             float tau_vel_call,
                             float B_call)
@@ -35,16 +56,21 @@ void motorctrl_init_viscous(float dt_call,
     last_vel_filt = 0.0f;
 }
 
+// motorctrl_set_viscous_B: change the damping coefficient.
 void motorctrl_set_viscous_B(float B_coeff)
 {
     B = B_coeff;
 }
 
+// motorctrl_get_viscous_B: return the damping coefficient.
 float motorctrl_get_viscous_B(void)
 {
     return B;
 }
 
+// motorctrl_viscous: return a duty command u = -B * v, where v is the
+// encoder velocity (counts per unit of dt) passed through a first-order
+// low-pass filter, clamped to +/-100%. Does not write the motor.
 float motorctrl_viscous(int32_t encoder_count)
 {
     int pos    = encoder_count;
@@ -61,6 +87,10 @@ float motorctrl_viscous(int32_t encoder_count)
     return u;
 }
 
+// ---------------- PID controller (not used by the task) ----------------
+
+// pid_init: set gains, initial integral and derivative, sample period dt and
+// a deadzone in encoder counts.
 void pid_init(float kp_call,
               float ki_call,
               float kd_call,
@@ -79,6 +109,11 @@ void pid_init(float kp_call,
     lastError = 0;
 }
 
+// pid_step: one PID update toward target_count, written straight to the
+// motor. Outside the deadzone: u = P + I + D clamped to +/-100%, with the
+// integral only updated when the output is not saturated (anti-windup).
+// Inside the deadzone: motor off and state cleared.
+// (lastError is an int, so the stored error is truncated to whole counts.)
 void pid_step(int32_t encoder_count,
               int32_t target_count)
 {
@@ -124,6 +159,7 @@ void pid_step(int32_t encoder_count,
     }
 }
 
+// pid_set_gains: change kp, ki, kd.
 void pid_set_gains(float new_kp,
                    float new_ki,
                    float new_kd)
@@ -133,24 +169,35 @@ void pid_set_gains(float new_kp,
     kd = new_kd;
 }
 
+// pid_set_deadzone: change the deadzone (encoder counts).
 void pid_set_deadzone(int new_deadzone)
 {
     deadzone = new_deadzone;
 }
 
+// pid_clear_state: reset the integral, derivative and last error.
 void pid_clear_state(void) {
     integral  = 0.0f;
     lastError = 0;
     deriv     = 0.0f;
 }
 
+// ---------------- Duty ramp (used by the task) ----------------
+
 // ===== Ramp state (ms tick) =====
+// Both targets start at 0, so the motor is off from power-up until the
+// first motor_ramp_set() call (the first GO).
 static volatile float    s_u_cur = 0.0f;      // currently applied duty
 static volatile float    s_u_tgt = 0.0f;      // target duty
 static volatile float    s_step_per_tick = 0; // duty % per task period
 static uint32_t          s_tick_ms = 1;       // task period in milliseconds
 static TickType_t        s_period_ticks = 1;  // task period in FreeRTOS ticks
 
+// motor_ramp_set: set a new target duty pct (clamped to 0-100%) and a step
+// size so that the ramp task reaches it in ceil(ramp_ms / period) periods,
+// measured from the duty applied now. Called from the trial task; the ramp
+// task does the writing. Calling it again before the ramp ends restarts the
+// ramp from the current duty (this is what makes the GO drop exponential).
 void motor_ramp_set(float pct, uint32_t ramp_ms)
 {
     // Clamp to [0,100]
@@ -173,6 +220,9 @@ void motor_ramp_set(float pct, uint32_t ramp_ms)
     s_step_per_tick = du / (float)n_ticks;
 }
 
+// motor_ramp_task: every period, move the applied duty one step toward the
+// target (or onto it if within one step) and write it to the driver. It
+// writes on every period even when the duty is not changing.
 static void motor_ramp_task(void *pv)
 {
     // Period is fixed from motor_ramp_start(); clamp to >=1 tick
@@ -202,6 +252,9 @@ static void motor_ramp_task(void *pv)
     }
 }
 
+// motor_ramp_start: set the ramp period (tick_ms, at least 1; app_main uses
+// 1ms) and create the "motor_ramp" task (2048-byte stack, priority 6, not
+// pinned to a core). Call once at boot, after init_mcpwm_highres().
 void motor_ramp_start(uint32_t tick_ms)
 {
     if (tick_ms == 0) tick_ms = 1;

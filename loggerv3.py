@@ -1,6 +1,42 @@
 """
 Behavioral Task Data Logger - Enhanced with Penalty State Support
 Requirements: pip install pyserial matplotlib numpy
+
+What it does
+------------
+PC logger for the manipulandum task firmware (main/phase1tieredreward.c).
+A Tkinter window that reads the one-line trial summaries the device prints
+over its USB-UART console, shows running statistics and plots, and saves one
+CSV per session. Use this logger (not loggerv2.py, p1_logger.py,
+config_gui.py or comport.py) with the deployed firmware.
+
+Serial input
+------------
+Port chosen in the window, opened at 115200 baud (8N1). The link is one way:
+the logger never sends anything, so it cannot start, stop or change the task.
+Only lines starting with "TRIAL," are used; ESP-IDF log lines are ignored:
+    TRIAL,<outcome>,<rt_ms>,<position>,<level>
+outcome  CORRECT (rewarded), TIMEOUT or EARLY (premature pull, penalty)
+rt_ms    CORRECT: GO to the end of the 150ms hold (includes the hold);
+         EARLY: cue onset to the pull; TIMEOUT: 0
+position lever count at the start of RESET (not the peak of the pull)
+level    reward level 0, 1 or 2 (R0-R2)
+Lines are kept only while recording (between Start and Stop).
+
+Output
+------
+behavioral_data/<subject>/<subject>_<YYYY-MM-DD_HH-MM-SS>.csv, created in the
+folder the program is run from. Columns: Trial (count of lines received since
+Start, not the firmware's trial number), Timestamp (PC clock when the line was
+processed; not synchronized with the device or the recording), RewardLevel,
+Outcome, ReactionTime_ms, EncoderPosition. Then '#' comment rows: subject,
+weight, date, counts by outcome, success rate, water (from the 4/8/12µL table
+in __init__), performance by level, notes, and the timestamped event log.
+For timing, use the TTL events and lever voltage on the recording system;
+this file is for monitoring and bookkeeping.
+
+Settings-tab parameters (window size, auto-save) change only this program's
+display and saving, never the task.
 """
 
 import tkinter as tk
@@ -18,7 +54,12 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import numpy as np
 
+# The whole program is this one class: it builds the window, owns the serial
+# reader thread and keeps the session's trials and statistics.
 class BehavioralDataLogger:
+    # Set up colors, fonts, the parameters, the empty session, the data folder
+    # (./behavioral_data, created if missing), then build the window and start
+    # the 100ms queue poll that hands serial lines to the GUI thread.
     def __init__(self, root):
         self.root = root
         self.root.title("Behavioral Task Data Acquisition System")
@@ -70,6 +111,9 @@ class BehavioralDataLogger:
         }
         
         # Water volumes per reward level (µL)
+        # Assumes 4µL per pump trigger and 1/2/3 triggers for R0/R1/R2. The
+        # dose is set on the pump, not in the firmware; change this table if
+        # your pump delivers a different volume.
         self.water_volumes = {0: 4, 1: 8, 2: 12}
         
         # Data storage - UPDATED with early trials
@@ -92,6 +136,8 @@ class BehavioralDataLogger:
         self.comparison_sessions = []
         self.timestamped_notes = []
         self.current_session_date = ""
+        # Relative path: the data folder is created in the current working
+        # directory, so run the program from where the data should go.
         self.data_dir = Path("behavioral_data")
         self.data_dir.mkdir(exist_ok=True)
         
@@ -99,6 +145,9 @@ class BehavioralDataLogger:
         self.subject_sessions = {}
         
         # Serial communication
+        # The reader thread (read_serial) puts TRIAL lines on data_queue; the
+        # Tk thread takes them off in check_queue, since Tk widgets may only
+        # be touched from the thread that runs mainloop().
         self.serial_port = None
         self.is_recording = False
         self.serial_thread = None
@@ -120,6 +169,11 @@ class BehavioralDataLogger:
         # Start queue checker
         self.check_queue()
     
+    # ------------------------------------------------------------------
+    # Window construction
+    # ------------------------------------------------------------------
+
+    # Set the ttk theme and the styles used by the notebook, panes and tables.
     def configure_styles(self):
         """Configure ttk styles"""
         style = ttk.Style()
@@ -155,12 +209,16 @@ class BehavioralDataLogger:
                  background=[('selected', self.colors['chart_fill'])],
                  foreground=[('selected', self.colors['text'])])
     
+    # List the subjects: every subfolder of behavioral_data/ is one subject.
     def load_subjects(self):
         """Load existing subject folders"""
         if self.data_dir.exists():
             self.subjects = [d.name for d in self.data_dir.iterdir() if d.is_dir()]
             self.subjects.sort()
     
+    # Build a titled panel (title, optional subtitle, separator) and return
+    # (frame, content). Its frames are registered so the recording tint can
+    # recolor them.
     def create_section(self, parent, title, subtitle=None):
         """Create a clean section with title"""
         frame = tk.Frame(parent, bg=self.colors['panel'])
@@ -195,6 +253,8 @@ class BehavioralDataLogger:
         
         return frame, content
     
+    # Build the header (title and STANDBY/CONNECTED/RECORDING status) and the
+    # three tabs: Current Session, Multi-Subject Dashboard, Settings.
     def create_widgets(self):
         # Main container
         main = tk.Frame(self.root, bg=self.colors['bg'])
@@ -261,6 +321,8 @@ class BehavioralDataLogger:
         self.create_dashboard_tab()
         self.create_settings_tab()
     
+    # Current Session tab: three resizable panes (controls on the left, stats,
+    # plots and the trial table in the middle, side statistics on the right).
     def create_session_tab(self):
         """Create the current session tab"""
         content = tk.Frame(self.session_tab, bg=self.colors['bg'])
@@ -293,6 +355,8 @@ class BehavioralDataLogger:
         self.create_middle_area(middle_area)
         self.create_right_sidebar(right_sidebar)
     
+    # Multi-Subject Dashboard tab: a per-subject summary table and a plot of
+    # cumulative success rate, both filled from saved CSV files.
     def create_dashboard_tab(self):
         """Create multi-subject dashboard tab"""
         content = tk.Frame(self.dashboard_tab, bg=self.colors['bg'])
@@ -412,6 +476,8 @@ class BehavioralDataLogger:
         self.canvas_multi.draw()
         self.canvas_multi.get_tk_widget().pack(fill=tk.BOTH, expand=True)
     
+    # Settings tab: sliding-window size and auto-save controls (logger only;
+    # nothing is sent to the device) and a fixed information text.
     def create_settings_tab(self):
         """Create settings tab"""
         content = tk.Frame(self.settings_tab, bg=self.colors['bg'])
@@ -518,6 +584,10 @@ class BehavioralDataLogger:
                                              height=15, bg=self.colors['panel'])
         info_text.pack(fill='both', expand=True)
         
+        # Information text, filled in once when the window is built (the
+        # parameter values shown do not update later). Its "EARLY ... 2000ms
+        # delay" line is out of date: the deployed firmware's penalty is
+        # 4000ms (PENALTY_DURATION_MS).
         info_text.insert('1.0', f"""Data Directory: {self.data_dir.absolute()}
 
 Total Subjects: {len(self.subjects)}
@@ -562,6 +632,7 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
 """)
         info_text.config(state='disabled')
     
+    # One settings row: label, description and a slider bound to `var`.
     def create_param_row(self, parent, label, var, min_val, max_val, unit, description):
         """Create parameter row"""
         row = tk.Frame(parent, bg='white')
@@ -594,18 +665,24 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
                 font=self.body_font, fg=self.colors['text_secondary'],
                 bg='white').pack(side='left')
     
+    # Auto-save checkbox callback: only shows a message; check_autosave reads
+    # the checkbox on every trial.
     def toggle_autosave(self):
         """Toggle autosave"""
         if self.params['autosave_enabled'].get():
             messagebox.showinfo("Auto-Save Enabled", 
                               f"Session will auto-save every {self.params['autosave_interval'].get()} trials.")
     
+    # APPLY CHANGES: redraw the plots with the current window size. The
+    # sliders take effect on their own; nothing goes to the device.
     def apply_parameters(self):
         """Apply parameters"""
         messagebox.showinfo("Parameters Applied", 
                            "Real-time parameters updated.")
         self.update_plots()
     
+    # Left pane: subject entry and selector, weight, serial port and CONNECT,
+    # START/STOP/SAVE/CLEAR, and loading earlier sessions for comparison.
     def create_left_sidebar(self, parent):
         """Create left sidebar"""
         # Subject
@@ -769,6 +846,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
                                          highlightthickness=1)
         self.comparison_list.pack(fill='both', expand=True, pady=(10, 0))
     
+    # Middle pane: five stat cards (Total, Correct, Early, Success %, Window
+    # %), the performance and reaction-time plots, and the last-50-trials table.
     def create_middle_area(self, parent):
         """Create middle area - UPDATED with Early stat card"""
         # Stats cards - NOW WITH 5 CARDS including Early
@@ -946,6 +1025,9 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         self.trial_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
     
+    # Right pane (scrollable): water totals, current streak, RT mean±SD and
+    # success rate by level, the free-text notes box and the timestamped
+    # event log (LOG button).
     def create_right_sidebar(self, parent):
         """Create right sidebar with scrollable canvas"""
         # Create canvas with scrollbar for right sidebar
@@ -966,6 +1048,9 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         scrollbar.pack(side="right", fill="y")
         
         # Mouse wheel scrolling
+        # Scroll the right pane by one unit per wheel notch (delta 120 on
+        # Windows). bind_all means the wheel scrolls this pane anywhere in
+        # the window.
         def _on_mousewheel(event):
             canvas.yview_scroll(int(-1*(event.delta/120)), "units")
         canvas.bind_all("<MouseWheel>", _on_mousewheel)
@@ -1166,6 +1251,11 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
                                                                    height=6)
         self.timestamped_notes_display.pack(fill='x')
     
+    # ------------------------------------------------------------------
+    # Controls: subjects, notes, serial connection
+    # ------------------------------------------------------------------
+
+    # Tint the window pink while recording (and back to white when stopped).
     def set_recording_background(self, recording):
         """Change background"""
         bg = self.colors['bg_recording'] if recording else self.colors['bg']
@@ -1179,6 +1269,9 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
             try: w.config(bg=panel)
             except: pass
     
+    # LOG button / Enter in the event-log entry: store the note with the PC
+    # clock time and the number of trials received so far ("—" when not
+    # recording). Saved in the CSV's "# Event Log" section.
     def add_timestamped_note(self):
         """Add timestamped note"""
         text = self.timestamped_note_entry.get().strip()
@@ -1186,6 +1279,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
             return
         
         timestamp = datetime.now().strftime('%H:%M:%S')
+        # Trial count at the time of the note: the number of TRIAL lines
+        # received since Start, i.e. the note follows that trial.
         trial = len(self.trials) if self.is_recording else "—"
         
         note = {
@@ -1203,6 +1298,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         self.timestamped_note_entry.delete(0, tk.END)
     
+    # Fill the port list with the serial ports pyserial finds and preselect
+    # the first one (on the lab PC the board appeared as COM7).
     def refresh_ports(self):
         """Refresh ports"""
         ports = serial.tools.list_ports.comports()
@@ -1211,6 +1308,7 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         if port_list:
             self.port_combo.current(0)
     
+    # ADD: create behavioral_data/<name>/ and select the new subject.
     def add_subject(self):
         """Add subject"""
         name = self.new_subject_entry.get().strip()
@@ -1229,6 +1327,9 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         self.subject_combo.set(name)
         self.new_subject_entry.delete(0, tk.END)
     
+    # CONNECT: open the chosen port at 115200 baud (the firmware's console
+    # speed) and start the background reader thread. Only one program can
+    # hold the port, so close idf.py monitor first.
     def connect_serial(self):
         """Connect serial"""
         port = self.port_var.get()
@@ -1249,6 +1350,16 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         except Exception as e:
             messagebox.showerror("Error", f"Connection failed:\n\n{str(e)}")
     
+    # ------------------------------------------------------------------
+    # Data path: serial thread -> queue -> GUI thread
+    # ------------------------------------------------------------------
+
+    # Background thread: read whatever bytes have arrived, split them into
+    # lines and queue every line that starts with "TRIAL,". All other console
+    # output (boot messages, ESP-IDF log lines) is dropped here. Lines are
+    # queued whether or not a session is recording; check_queue decides.
+    # Note: the loop polls in_waiting without sleeping, so it keeps one CPU
+    # core busy while connected. A serial error ends the thread.
     def read_serial(self):
         """Read serial"""
         buffer = ""
@@ -1258,6 +1369,7 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
                     data = self.serial_port.read(self.serial_port.in_waiting).decode('utf-8', errors='ignore')
                     buffer += data
                     
+                    # A partial line stays in `buffer` until its '\n' arrives.
                     while '\n' in buffer:
                         line, buffer = buffer.split('\n', 1)
                         line = line.strip()
@@ -1267,6 +1379,12 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
                 print(f"Serial error: {e}")
                 break
     
+    # Runs on the Tk thread every 100ms: drain the queue and process each
+    # TRIAL line if a session is recording (lines that arrive while stopped
+    # are discarded). Reschedules itself at the end.
+    # Note: only queue.Empty is caught. An exception from process_trial_data
+    # (for example a TRIAL line with a non-integer field) would skip the
+    # reschedule below, and no further lines would be processed.
     def check_queue(self):
         """Check queue"""
         try:
@@ -1279,15 +1397,23 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         self.root.after(100, self.check_queue)
     
+    # Parse one line, TRIAL,<outcome>,<rt_ms>,<position>,<level>, into a trial
+    # record, store it and update every display.
     def process_trial_data(self, line):
         """Process trial - UPDATED to handle EARLY outcome"""
         parts = line.split(',')
         if len(parts) >= 5 and parts[0] == 'TRIAL':
             trial = {
+                # PC time at processing (up to ~100ms after arrival); not the
+                # device's or the recording system's clock.
                 'timestamp': datetime.now().isoformat(),
+                # Count of lines since Start, not the firmware's trial number.
                 'trial_number': len(self.trials) + 1,
                 'outcome': parts[1],  # Can be CORRECT, TIMEOUT, or EARLY
+                # rt_ms: CORRECT includes the 150ms hold; EARLY is from cue
+                # onset; TIMEOUT is 0.
                 'reaction_time': int(parts[2]),
+                # Lever count at the start of RESET, not the pull's peak.
                 'encoder_position': int(parts[3]),
                 'reward_level': int(parts[4])
             }
@@ -1300,6 +1426,14 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
             self.update_trial_table(trial)
             self.check_autosave()
     
+    # ------------------------------------------------------------------
+    # Running statistics and plots
+    # ------------------------------------------------------------------
+
+    # Update outcome counts, the streak, the cumulative success rate (CORRECT
+    # / all trials, so EARLY and TIMEOUT both count as failures) and the
+    # sliding-window rate over the last window_size trials; refresh the cards
+    # and plots.
     def update_stats(self, trial):
         """Update stats - UPDATED to track early trials"""
         self.session_stats['total'] += 1
@@ -1365,6 +1499,7 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         self.update_plots()
     
+    # Per-level success rate (CORRECT / trials of that level) for the right pane.
     def update_reward_stats(self, trial):
         """Update reward stats"""
         level = trial['reward_level']
@@ -1386,6 +1521,9 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
                 self.reward_stats[lv]['rate'].config(text="—%")
                 self.reward_stats[lv]['trials'].config(text=f"n=0")
     
+    # Add the level's volume from water_volumes for each CORRECT trial (an
+    # estimate from the 4/8/12µL table, not a measurement) and refresh the
+    # total and per-level breakdown.
     def update_water_consumption(self, trial):
         """Update water tracking - no water for EARLY trials"""
         if trial['outcome'] == 'CORRECT':
@@ -1403,6 +1541,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
                 lv_water = lv_correct * self.water_volumes[lv]
                 self.water_breakdown_labels[lv].config(text=f"{lv_water} µL")
     
+    # Mean ± SD of rt_ms over this level's CORRECT trials (np.std: population
+    # SD). The values include the 150ms hold.
     def update_rt_statistics(self, trial):
         """Update RT statistics - only for CORRECT trials"""
         if trial['outcome'] != 'CORRECT':
@@ -1422,6 +1562,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
             
             self.rt_stat_labels[level]['mean'].config(text=f"{mean_rt:.0f}±{std_rt:.0f}")
     
+    # Insert the trial at the top of the Recent Trials table (row tinted by
+    # outcome) and drop the oldest row beyond 50.
     def update_trial_table(self, trial):
         """Update trial table - UPDATED with EARLY color coding"""
         time_str = datetime.fromisoformat(trial['timestamp']).strftime('%H:%M:%S')
@@ -1447,6 +1589,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         if len(children) > 50:
             self.trial_tree.delete(children[-1])
     
+    # If auto-save is on, save the session every autosave_interval trials.
+    # Auto-saves overwrite the same file (the name is fixed at Start).
     def check_autosave(self):
         """Check autosave"""
         if not self.params['autosave_enabled'].get():
@@ -1459,11 +1603,15 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
             self.save_session(autosave=True)
             self.last_autosave_trial = len(self.trials)
     
+    # Redraw both session plots.
     def update_plots(self):
         """Update plots"""
         self.update_performance_plot()
         self.update_rt_plot()
     
+    # Performance plot (last 100 trials): cumulative success rate (dashed,
+    # filled), the sliding-window rate recomputed for each point, and any
+    # loaded comparison sessions in gray.
     def update_performance_plot(self):
         """Update performance"""
         if not self.performance_data:
@@ -1475,6 +1623,10 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         cum = [d['success_rate'] for d in self.performance_data[-100:]]
         
         # Recalculate window
+        # Note: idx assumes at least 100 points. With fewer than 100 trials it
+        # is negative or offset, so the plotted window line is wrong (zeros
+        # early in a session). The "Window" stat card, computed in
+        # update_stats, is not affected.
         window = []
         for i, _ in enumerate(self.performance_data[-100:]):
             idx = len(self.performance_data) - 100 + i
@@ -1531,6 +1683,9 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         self.canvas_perf.draw()
     
+    # Reaction-time plot: rt_ms of CORRECT trials against trial number, one
+    # color per level, with a straight-line fit per level once it has more
+    # than 5 points.
     def update_rt_plot(self):
         """Update RT - only plots CORRECT trials"""
         correct = [t for t in self.trials if t['outcome'] == 'CORRECT']
@@ -1577,6 +1732,12 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         self.canvas_rt.draw()
     
+    # ------------------------------------------------------------------
+    # Earlier sessions: comparison and dashboard
+    # ------------------------------------------------------------------
+
+    # LOAD SESSIONS: pick saved CSVs of the active subject and overlay their
+    # cumulative success rate on the performance plot.
     def load_comparison_sessions(self):
         """Load sessions"""
         subject = self.subject_var.get()
@@ -1606,6 +1767,11 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         self.update_plots()
     
+    # Read one saved session CSV (the format written by save_session): skip
+    # rows before the "Trial" header and '#' comment rows, keep rows with at
+    # least 6 fields, and rebuild the cumulative success rate. The session's
+    # date is taken from the file name (the part after the first '_').
+    # Returns None if no trials were read or on any error.
     def load_session_file(self, path):
         """Load session - UPDATED to handle EARLY outcome"""
         try:
@@ -1614,6 +1780,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
                 reader = csv.reader(f)
                 header_found = False
                 
+                # The event-log rows at the end of the file have 3 fields, so
+                # the len(row) >= 6 test below skips them.
                 for row in reader:
                     if not row or row[0].startswith('#'):
                         continue
@@ -1653,12 +1821,15 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
             print(f"Load error: {e}")
             return None
     
+    # Remove the comparison sessions from the performance plot.
     def clear_comparison(self):
         """Clear comparisons"""
         self.comparison_sessions = []
         self.comparison_list.delete(0, tk.END)
         self.update_plots()
     
+    # LOAD SUBJECTS: ask yes/no for each subject, load all of each chosen
+    # subject's CSVs and fill the dashboard.
     def load_multi_subjects(self):
         """Load multi subjects"""
         selected = []
@@ -1684,6 +1855,10 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         self.refresh_dashboard()
     
+    # Dashboard: per subject, the number of sessions, total trials, overall
+    # success %, mean rt_ms of CORRECT trials and the best session's date;
+    # and a plot of each session's cumulative success rate. Sessions are
+    # concatenated per subject, and each restarts at trial 1 on the x axis.
     def refresh_dashboard(self):
         """Refresh dashboard"""
         for item in self.subject_tree.get_children():
@@ -1764,6 +1939,7 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         self.canvas_multi.draw()
     
+    # Empty the dashboard table and plot.
     def clear_dashboard(self):
         """Clear dashboard"""
         self.subject_sessions = {}
@@ -1772,6 +1948,14 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         self.ax_multi.clear()
         self.canvas_multi.draw()
     
+    # ------------------------------------------------------------------
+    # Session control: start, stop, save, clear
+    # ------------------------------------------------------------------
+
+    # START: needs a subject and an open port. Resets all session data and
+    # displays, fixes the session's file name time stamp, and starts keeping
+    # TRIAL lines. Note: it does not ask about unsaved trials from a previous
+    # session; pressing Start again after Stop discards them.
     def start_session(self):
         """Start session - UPDATED to reset early counter"""
         if not self.subject_var.get():
@@ -1824,6 +2008,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         self.success_label.config(text="0.0")
         self.window_label.config(text="0.0")
         
+        # Used in the file name and the "# Date" row; every save of this
+        # session (manual or auto) writes the same file.
         self.current_session_date = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
         
         self.is_recording = True
@@ -1837,6 +2023,8 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         self.save_btn.config(state='disabled')
         self.clear_btn.config(state='disabled')
     
+    # STOP: stop keeping TRIAL lines (the port stays open and the device keeps
+    # running trials) and enable SAVE and CLEAR.
     def stop_session(self):
         """Stop session"""
         self.is_recording = False
@@ -1848,6 +2036,10 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         self.save_btn.config(state='normal', bg=self.colors['text'])
         self.clear_btn.config(state='normal', bg=self.colors['text_secondary'])
     
+    # SAVE (or auto-save): write behavioral_data/<subject>/<subject>_<date>.csv
+    # with one row per trial, then '#' metadata rows, per-level performance,
+    # the notes box and the timestamped event log. Overwrites the file if it
+    # exists. Shows a summary unless auto-saving.
     def save_session(self, autosave=False):
         """Save session - UPDATED to include early trial stats"""
         if not self.trials:
@@ -1864,6 +2056,7 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
             with open(filename, 'w', newline='') as f:
                 writer = csv.writer(f)
                 
+                # Header row; load_session_file looks for the 'Trial' cell.
                 writer.writerow(['Trial', 'Timestamp', 'RewardLevel', 'Outcome', 'ReactionTime_ms', 'EncoderPosition'])
                 
                 for t in self.trials:
@@ -1929,6 +2122,9 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         except Exception as e:
             messagebox.showerror("Error", f"Save failed:\n\n{str(e)}")
     
+    # CLEAR (only when stopped): offer to save unsaved trials (Yes = save and
+    # clear, No = clear, Cancel = keep), then reset the session data,
+    # displays and the notes box. Use it before switching to the next subject.
     def clear_session(self):
         """Clear session"""
         if self.is_recording:
@@ -1993,10 +2189,13 @@ ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
         
         messagebox.showinfo("Cleared", "Ready for new session.")
     
+    # Close the serial port when the object is destroyed.
     def __del__(self):
         if self.serial_port and self.serial_port.is_open:
             self.serial_port.close()
 
+# Run from the folder where behavioral_data/ should be created:
+#     python loggerv3.py
 if __name__ == "__main__":
     root = tk.Tk()
     app = BehavioralDataLogger(root)

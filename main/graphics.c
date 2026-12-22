@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 
+// graphics.c - MIPI DSI display and LVGL setup for the cue screen.
+//
+// Based on Espressif's MIPI DSI + LVGL example (CC0 notice above).
+// Hardware: the ESP32-P4-Function-EV-Board's 7in 1024x600 LCD with an EK79007
+// controller, 2 DSI data lanes, 60Hz, RGB888. DSI PHY powered from on-chip
+// LDO channel 3 at 2500mV. LCD reset on GPIO27. Backlight pin GPIO26 (see
+// bsp_init_lcd_backlight below).
+// What it starts: lcd_init() creates the LVGL display, two partial-render
+// draw buffers in PSRAM, an esp_timer that advances the LVGL clock every 2ms,
+// the recursive mutex lvgl_api_mux, and the "LVGL" task (priority 7) that
+// calls lv_timer_handler() every 1-20ms. The task-specific screen content
+// (gratings, lever bar, trial counter) is built in phase1tieredreward.c.
+
 #include <stdio.h>
 #include "esp_heap_caps.h"
 #include "sdkconfig.h"
@@ -22,8 +35,13 @@
 #include "graphics.h"
 
 static const char* TAG = "GRPH";
+// Recursive mutex guarding every LVGL call (created at the end of lcd_init()).
 SemaphoreHandle_t lvgl_api_mux = NULL;
 
+// lvgl_flush_cb: LVGL flush callback. Hands the rendered area to the panel
+// driver; the area's end coordinates are inclusive in LVGL and exclusive in
+// esp_lcd, hence the +1. LVGL is told the flush is done in
+// notify_lvgl_flush_ready().
 void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
     esp_lcd_panel_handle_t panel_handle = lv_display_get_user_data(disp);
@@ -35,12 +53,16 @@ void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
     esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, px_map);
 }
 
+// increase_lvgl_tick: esp_timer callback, every LVGL_TICK_PERIOD_MS (2ms).
 void increase_lvgl_tick(void *arg)
 {
     /* Tell LVGL how many milliseconds has elapsed */
     lv_tick_inc(LVGL_TICK_PERIOD_MS);
 }
 
+// lvgl_lock: take the recursive LVGL mutex; timeout_ms = -1 waits forever.
+// Returns true if taken. The task's display helpers use a 10ms timeout and
+// skip the update if the lock is not free in time.
 bool lvgl_lock(int timeout_ms)
 {
     // Convert timeout in milliseconds to FreeRTOS ticks
@@ -49,11 +71,16 @@ bool lvgl_lock(int timeout_ms)
     return xSemaphoreTakeRecursive(lvgl_api_mux, timeout_ticks) == pdTRUE;
 }
 
+// lvgl_unlock: release the recursive LVGL mutex.
 void lvgl_unlock(void)
 {
     xSemaphoreGiveRecursive(lvgl_api_mux);
 }
 
+// lvgl_port_task ("LVGL", priority 7): run lv_timer_handler() under the
+// mutex, then sleep for the delay it asks for, kept within 1-20ms.
+// (ui_update_task in phase1tieredreward.c also calls lv_timer_handler()
+// every 10ms, under the same mutex.)
 void lvgl_port_task(void *arg)
 {
     ESP_LOGI(TAG, "Starting LVGL task");
@@ -74,6 +101,8 @@ void lvgl_port_task(void *arg)
     }
 }
 
+// notify_lvgl_flush_ready: DPI panel "color transfer done" callback; tells
+// LVGL the draw buffer can be reused.
 bool notify_lvgl_flush_ready(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *edata, void *user_ctx)
 {
     lv_display_t *disp = (lv_display_t *)user_ctx;
@@ -81,6 +110,8 @@ bool notify_lvgl_flush_ready(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_eve
     return false;
 }
 
+// bsp_enable_dsi_phy_power: power the DSI PHY from LDO channel 3 at 2500mV.
+// Not called: lcd_init() does the same with literal values.
 void bsp_enable_dsi_phy_power(void)
 {
     // Turn on the power for MIPI DSI PHY, so it can go from "No Power" state to "Shutdown" state
@@ -94,6 +125,8 @@ void bsp_enable_dsi_phy_power(void)
     ESP_LOGI(TAG, "MIPI DSI PHY Powered on");
 }
 
+// bsp_init_lcd_backlight: configure GPIO26 (backlight) as an output.
+// Not called anywhere, so GPIO26 is never configured as an output.
 void bsp_init_lcd_backlight(void)
 {
     gpio_config_t bk_gpio_config = {
@@ -103,13 +136,23 @@ void bsp_init_lcd_backlight(void)
     ESP_ERROR_CHECK(gpio_config(&bk_gpio_config));
 }
 
+// bsp_set_lcd_backlight: write `level` to GPIO26. app_main calls it once
+// with 1 after the screen is built.
 void bsp_set_lcd_backlight(uint32_t level)
 {
     gpio_set_level(PIN_NUM_BK_LIGHT, level);
 }
 
+// lcd_init: bring up the panel and LVGL; called once from app_main before the
+// task's screen is built. Steps: DSI PHY power (LDO channel 3, 2500mV), DSI
+// bus (2 lanes), DBI command interface, EK79007 panel at 1024x600 60Hz RGB888
+// with reset on GPIO27, LVGL display 1024x600 with two partial draw buffers
+// in PSRAM, flush callbacks, the 2ms LVGL tick timer, the LVGL mutex, and the
+// LVGL task. Asserts (and so resets the board) if the PSRAM buffers cannot be
+// allocated. Returns the LVGL display.
 lv_display_t* lcd_init()
 {
+    // (This log line is printed before the LDO is acquired just below.)
     ESP_LOGI(TAG, "MIPI DSI PHY Powered on");
     esp_ldo_channel_handle_t ldo_mipi_phy = NULL;
     esp_ldo_channel_config_t ldo_mipi_phy_config = {
@@ -141,7 +184,7 @@ lv_display_t* lcd_init()
         },
     };
     const esp_lcd_panel_dev_config_t panel_config = {
-        .reset_gpio_num = 27,           // Set to -1 if not use
+        .reset_gpio_num = 27,           // Set to -1 if not use (GPIO27 = PIN_NUM_LCD_RST in graphics.h)
         .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,     // Implemented by LCD command `36h`
         .bits_per_pixel = 24,    // Implemented by LCD command `3Ah` (16/18/24)
         .vendor_config = &vendor_config,
@@ -155,6 +198,7 @@ lv_display_t* lcd_init()
     ESP_LOGI(TAG, "Initialize LVGL library");
     lv_init();
     // create a lvgl display
+    // lv_display_create(width, height): V_RES (1024) wide by H_RES (600) high.
     lv_display_t *display = lv_display_create(MIPI_DSI_LCD_V_RES, MIPI_DSI_LCD_H_RES);
 
     lv_obj_t *scr = lv_disp_get_scr_act(display);
@@ -178,6 +222,7 @@ lv_display_t* lcd_init()
     // initialize LVGL draw buffers
     lv_display_set_buffers(display, buf1, buf2, draw_buffer_sz, LV_DISPLAY_RENDER_MODE_PARTIAL);
     // set color depth
+    // (Set explicitly to RGB888, whatever LV_COLOR_DEPTH lv_conf.h selects.)
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB888);
     // set the callback which can copy the rendered image to an area of the display
     lv_display_set_flush_cb(display, lvgl_flush_cb);
@@ -198,6 +243,8 @@ lv_display_t* lcd_init()
     ESP_ERROR_CHECK(esp_timer_start_periodic(lvgl_tick_timer, LVGL_TICK_PERIOD_MS * 1000));
 
     // LVGL APIs are meant to be called across the threads without protection, so we use a mutex here
+    // (In this firmware every LVGL call from the LVGL, ui and trial tasks is
+    // made with this recursive mutex held, through lvgl_lock()/lvgl_unlock().)
     lvgl_api_mux = xSemaphoreCreateRecursiveMutex();
     assert(lvgl_api_mux);
 

@@ -1,3 +1,14 @@
+// encoder_out.c - sends the lever position to the recording system as a voltage.
+//
+// Hardware: Adafruit MCP4725 12-bit DAC at I2C address 0x62 on I2C port 0
+// (legacy driver), SDA GPIO32, SCL GPIO36, 100kHz, internal pull-ups enabled.
+// The DAC output (VOUT) goes to Intan ANALOG-IN-1.
+// Mapping: code = (clamp(count, -200, +200) + 200) * 4095 / 400 (integer
+// arithmetic), V = VDD_DAC * code / 4096. With a 3.3V DAC supply, 0 counts is
+// about 1.65V, -200 counts 0V, +200 counts 3.3V, about 8.25mV per count.
+// To recover counts from a recording: counts = round((V - 1.65) / 0.00825).
+// The output is a staircase that changes every 5ms (encoder_read_task in
+// phase1tieredreward.c calls encoder_out_update() at that rate).
 #include "encoder_out.h"
 #include "driver/i2c.h"
 #include "esp_log.h"
@@ -13,12 +24,18 @@
 #define I2C_MASTER_RX_BUF_DISABLE   0
 
 #define MCP4725_ADDR                0x62
-#define MCP4725_CMD_WRITEDAC        0x40
+#define MCP4725_CMD_WRITEDAC        0x40   // "write DAC register" command
 
+// Counts that map to the ends of the DAC range (+/-200 counts -> 0..4095).
+// Rescale it with a different encoder resolution or lever length.
 #define ENCODER_MAX_RANGE           200
 
 static const char *TAG = "ENCODER_OUT";
 
+// encoder_out_init: configure and install I2C port 0 as master for the DAC.
+// Returns the error if the configuration fails. The result of
+// i2c_driver_install() is not checked (the check below is commented out),
+// so the function returns ESP_OK in that case.
 esp_err_t encoder_out_init(void) {
     i2c_config_t conf = {
         .mode             = I2C_MODE_MASTER,
@@ -50,6 +67,9 @@ esp_err_t encoder_out_init(void) {
 }
 
 
+// scale_encoder_to_dac: convert a count to a 12-bit DAC code.
+// Clamp to +/-ENCODER_MAX_RANGE, shift to 0..400, scale to 0..4095.
+// Example: 0 counts -> 200 * 4095 / 400 = 2047 (about 1.65V at 3.3V).
 static uint16_t scale_encoder_to_dac(int32_t encoder_val) { //  scale the voltage so we can read it on an analog in port on intan
     encoder_val = fminf(fmaxf(encoder_val, -ENCODER_MAX_RANGE),
                        +ENCODER_MAX_RANGE);
@@ -58,10 +78,17 @@ static uint16_t scale_encoder_to_dac(int32_t encoder_val) { //  scale the voltag
 }
 
 // rename to take *no* argument, and read from the encoder module directly
+// (Not done: the caller passes the count.)
+// encoder_out_update: write one count to the DAC. Sends a 3-byte "write DAC
+// register" packet with a 10ms I2C timeout. On failure prints
+// "I2C error: <code>" to the console and returns the error; the task ignores
+// the return value.
 esp_err_t encoder_out_update(int32_t encoder_val) {
     
     uint16_t dac = scale_encoder_to_dac(encoder_val);
 
+    // Byte 0: command 0x40. Byte 1: the top 8 bits of the 12-bit code.
+    // Byte 2: the low 4 bits, left-aligned.
     uint8_t packet[3] = {
         MCP4725_CMD_WRITEDAC,
         (uint8_t)(dac >> 4),                     // D11–D4
