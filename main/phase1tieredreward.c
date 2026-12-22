@@ -38,11 +38,11 @@
 #define EARLY_MOVEMENT_THRESHOLD -9
 #define INTERTRIAL_DELAY    500
 #define CUE_TONE_MS         500
-#define CUE_DELAY_MIN_MS    250
-#define CUE_DELAY_MAX_MS    450
+#define CUE_DELAY_MIN_MS    550
+#define CUE_DELAY_MAX_MS    850
 #define GO_CUE_MS           100
 #define GO_CUE_FREQ         4000
-#define TRIAL_TIMEOUT_MS    2500
+#define TRIAL_TIMEOUT_MS    1750
 #define RESET_DELAY_MS      1500
 #define STACK_SIZE          16384
 #define UI_TASK_PERIOD_MS   10
@@ -51,9 +51,9 @@
 #define REWARD_HOLD_MS      150
 #define RESET_THRESHOLD     5
 #define RESET_HOLD_MS       100
-#define HIGH_TORQUE         85.0f
-#define LOW_TORQUE          5.0f
-#define PENALTY_DURATION_MS  2000
+#define HIGH_TORQUE         31.7f
+#define LOW_TORQUE          1.9f
+#define PENALTY_DURATION_MS 4000
 #define TIMEOUT_TONE_FREQ   100   // Hz for timeout
 #define PENALTY_TONE_FREQ   200   // Hz penalty  
 #define OUTCOME_TONE_MS     500   // Duration for timeout/penalty tones

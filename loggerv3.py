@@ -521,6 +521,9 @@ class BehavioralDataLogger:
         info_text.insert('1.0', f"""Data Directory: {self.data_dir.absolute()}
 
 Total Subjects: {len(self.subjects)}
+TO USE:
+Connect USB on ESP32-P4 Dev board to PC. On Glider PC, it should show up as COM7
+
 
 Water Volumes per Reward Level:
 • Level 0 (1 drop): 4 µL
@@ -554,6 +557,8 @@ Tips:
 • Load previous sessions to compare learning
 • Multi-subject dashboard identifies cohort trends
 • Adjust parameters without interrupting session
+
+ENSURE YOU HAVE SAVED BEFORE MOVING TO NEXT SUBJECT BY HITTING CLEAR-> SAVE
 """)
         info_text.config(state='disabled')
     
